@@ -13,6 +13,7 @@ import io.horizontalsystems.stellarkit.models.SignedRawStellarTransaction
 import io.horizontalsystems.stellarkit.room.KitDatabase
 import io.horizontalsystems.stellarkit.room.Operation
 import io.horizontalsystems.stellarkit.room.OperationInfo
+import io.horizontalsystems.stellarkit.room.RescannedOperation
 import io.horizontalsystems.stellarkit.room.StellarAsset
 import io.horizontalsystems.stellarkit.room.clearDatabaseFile
 import io.horizontalsystems.stellarkit.room.databaseFile
@@ -121,6 +122,12 @@ class StellarKit private constructor(
     val operationsSyncStateFlow by operationManager::syncStateFlow
     val syncStateFlow by balancesManager::syncStateFlow
 
+    /**
+     * Emits after a rescan that wrote anything, also one that failed or was cancelled midway.
+     * [operationFlow] stays silent about rescanned operations.
+     */
+    val rescannedFlow: Flow<Unit> by operationManager::rescannedFlow
+
     @Volatile
     private var destroyed = false
 
@@ -196,6 +203,23 @@ class StellarKit private constructor(
 
     fun operationFlow(tagQuery: TagQuery): Flow<OperationInfo> {
         return operationManager.operationFlow(tagQuery)
+    }
+
+    /**
+     * Reads the stored range of history from Horizon again, replacing records and adding the missing ones. On failure
+     * the pages already read stay updated and nothing is removed. Operations Horizon no longer keeps stay as stored;
+     * when it keeps none of them, this fails with its 410 answer.
+     */
+    suspend fun rescanHistory() {
+        operationManager.rescanHistory()
+    }
+
+    /**
+     * Reads one stored operation from Horizon again; null when it is not stored. Throws, leaving the record as it was,
+     * when Horizon does not return the operation or returns less data than is stored.
+     */
+    suspend fun rescanOperation(id: Long): RescannedOperation? {
+        return operationManager.rescanOperation(id)
     }
 
     private fun startListener() {

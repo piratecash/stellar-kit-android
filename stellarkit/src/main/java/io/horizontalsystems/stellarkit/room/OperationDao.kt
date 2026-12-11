@@ -74,6 +74,12 @@ interface OperationDao {
     @Query("SELECT * FROM Operation ORDER BY id ASC LIMIT 1")
     suspend fun oldestOperation(): Operation?
 
+    @Query("SELECT * FROM Operation WHERE id IN (:ids)")
+    suspend fun operationsByIds(ids: List<Long>): List<Operation>
+
+    @Query("SELECT * FROM Tag WHERE operationId = :operationId")
+    suspend fun tags(operationId: Long): List<Tag>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(operationSyncState: OperationSyncState)
 

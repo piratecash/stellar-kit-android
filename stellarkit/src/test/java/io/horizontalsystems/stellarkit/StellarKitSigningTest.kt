@@ -208,6 +208,8 @@ class StellarKitSigningTest {
         override suspend fun latestOperation(): Operation? = null
         override suspend fun operationSyncState(): OperationSyncState? = null
         override suspend fun oldestOperation(): Operation? = null
+        override suspend fun operationsByIds(ids: List<Long>): List<Operation> = emptyList()
+        override suspend fun tags(operationId: Long): List<Tag> = emptyList()
         override suspend fun save(operationSyncState: OperationSyncState) = Unit
         override suspend fun save(operations: List<Operation>) = Unit
         override suspend fun deleteTags(operationIds: List<Long>) = Unit

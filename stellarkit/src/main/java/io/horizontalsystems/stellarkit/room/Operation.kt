@@ -228,6 +228,12 @@ data class OperationInfo(
     val initial: Boolean,
 )
 
+/** [changed] is false when the stored record and its tags already matched Horizon. */
+data class RescannedOperation(
+    val operation: Operation,
+    val changed: Boolean,
+)
+
 @Entity
 data class OperationSyncState(
     @PrimaryKey

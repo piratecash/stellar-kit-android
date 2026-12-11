@@ -5,7 +5,11 @@ import io.horizontalsystems.stellarkit.room.Operation
 import io.horizontalsystems.stellarkit.room.OperationDao
 import io.horizontalsystems.stellarkit.room.OperationInfo
 import io.horizontalsystems.stellarkit.room.OperationSyncState
+import io.horizontalsystems.stellarkit.room.RescannedOperation
 import io.horizontalsystems.stellarkit.room.Tag
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,9 +18,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.stellar.sdk.Server
 import org.stellar.sdk.exception.BadRequestException
 import org.stellar.sdk.requests.RequestBuilder
+import org.stellar.sdk.responses.operations.InvokeHostFunctionOperationResponse
+import org.stellar.sdk.responses.operations.OperationResponse
 
 class OperationManager(
     private val server: Server,
@@ -29,6 +36,11 @@ class OperationManager(
     private val _syncStateFlow =
         MutableStateFlow<SyncState>(SyncState.NotSynced(StellarKit.SyncError.NotStarted))
     val syncStateFlow = _syncStateFlow.asStateFlow()
+
+    // Buffered so that a cancelled rescan can still signal the pages it has written.
+    private val _rescannedFlow =
+        MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val rescannedFlow: Flow<Unit> = _rescannedFlow.asSharedFlow()
 
     suspend fun operationsBefore(
         tagQuery: TagQuery,
@@ -140,21 +152,105 @@ class OperationManager(
         }
     }
 
-    private fun getOperations(
+    suspend fun rescanHistory() {
+        val latest = dao.latestOperation() ?: return
+        val oldest = dao.oldestOperation() ?: return
+        var pagingToken = (latest.id + 1).toString()
+        var written = false
+
+        try {
+            do {
+                val page = withContext(Dispatchers.IO) {
+                    fetchOperations(accountId, pagingToken, limit, RequestBuilder.Order.DESC)
+                }
+                logger.d { "Rescanning operations: ${page.size}, pagingToken: $pagingToken" }
+
+                // Only the range ordinary sync has already passed, so its position stays where it was.
+                val replacements = replacements(page.filter { it.id in oldest.id..latest.id })
+                if (replacements.isNotEmpty()) {
+                    // Not cancellable: a cancelled save may still commit, and then it would go without a signal.
+                    withContext(NonCancellable) {
+                        save(replacements)
+                        written = true
+                    }
+                }
+
+                val hasMore = page.size == limit && page.last().id > oldest.id
+                if (hasMore) pagingToken = page.last().pagingToken
+            } while (hasMore)
+        } finally {
+            if (written) _rescannedFlow.tryEmit(Unit)
+        }
+    }
+
+    suspend fun rescanOperation(id: Long): RescannedOperation? {
+        if (dao.operationsByIds(listOf(id)).isEmpty()) return null
+
+        val response = withContext(Dispatchers.IO) {
+            server.operations().includeTransactions(true).operation(id)
+        }
+
+        // Read after the request: a history rescan may have repaired the record meanwhile.
+        val stored = dao.operationsByIds(listOf(id)).single()
+        val storedTags = tagContents(id)
+        val replacement = checkNotNull(replacement(response, stored)) {
+            "Horizon returned less data for operation $id than is stored"
+        }
+
+        withContext(NonCancellable) {
+            save(listOf(replacement))
+            _rescannedFlow.tryEmit(Unit)
+        }
+
+        // Read back: Room converters normalize some values, so a fresh object may differ from an equal stored one.
+        val operation = dao.operationsByIds(listOf(id)).single()
+        return RescannedOperation(operation, changed = operation != stored || tagContents(id) != storedTags)
+    }
+
+    private suspend fun tagContents(operationId: Long) = dao.tags(operationId).map { it.copy(id = 0) }.toSet()
+
+    private suspend fun replacements(responses: List<OperationResponse>): List<Operation> {
+        val stored = dao.operationsByIds(responses.map { it.id }).associateBy { it.id }
+
+        return responses.mapNotNull { response ->
+            replacement(response, stored[response.id]).also {
+                if (it == null) logger.w { "Operation ${response.id} kept: Horizon returned less data than is stored" }
+            }
+        }
+    }
+
+    /** Null when the [response] is poorer than the [stored] operation and must not overwrite it. */
+    private fun replacement(response: OperationResponse, stored: Operation?): Operation? {
+        val operation = Operation.fromApi(response)
+        if (stored == null) return operation
+
+        val memoLost = stored.memo != null && operation.memo == null
+        val suppliedMovements = (response as? InvokeHostFunctionOperationResponse)?.assetBalanceChanges
+        val expectedMovements = maxOf(stored.contractBalanceChanges.orEmpty().size, suppliedMovements.orEmpty().size)
+        val movementsLost = operation.contractBalanceChanges.orEmpty().size < expectedMovements
+
+        return operation.takeUnless { response.transaction == null || memoLost || movementsLost }
+    }
+
+    private fun fetchOperations(
         accountId: String, pagingToken: String?, limit: Int, order: RequestBuilder.Order
-    ): List<Operation> {
-        val operationsRequest = server.operations()
+    ): List<OperationResponse> {
+        return server.operations()
             .forAccount(accountId)
             .limit(limit)
             .order(order)
             .cursor(pagingToken)
             .includeFailed(true)
             .includeTransactions(true)
+            .execute()
+            .records
+    }
 
+    private fun getOperations(
+        accountId: String, pagingToken: String?, limit: Int, order: RequestBuilder.Order
+    ): List<Operation> {
         try {
-            val execute = operationsRequest.execute()
-
-            return execute.records.map {
+            return fetchOperations(accountId, pagingToken, limit, order).map {
                 Operation.fromApi(it)
             }
         } catch (e: BadRequestException) {
@@ -169,6 +265,10 @@ class OperationManager(
     private suspend fun handle(operations: List<Operation>, initial: Boolean) {
         if (operations.isEmpty()) return
 
+        operationFlow.emit(OperationInfoWithTags(save(operations), initial))
+    }
+
+    private suspend fun save(operations: List<Operation>): List<OperationWithTags> {
         val operationWithTags = operations.map { operation ->
             OperationWithTags(operation, operation.tags(accountId))
         }
@@ -176,7 +276,7 @@ class OperationManager(
         val tags = operationWithTags.map { it.tags }.flatten()
         dao.saveWithTags(operations, tags)
 
-        operationFlow.emit(OperationInfoWithTags(operationWithTags, initial))
+        return operationWithTags
     }
 
     companion object {
