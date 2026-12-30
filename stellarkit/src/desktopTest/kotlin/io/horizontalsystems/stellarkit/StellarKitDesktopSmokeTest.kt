@@ -111,7 +111,11 @@ class StellarKitDesktopSmokeTest {
         override suspend fun loadAccount(accountId: String): TransactionBuilderAccount = error("unused")
         override suspend fun accountExists(accountId: String): Boolean = error("unused")
         override suspend fun transactionExists(txHash: String): Boolean = error("unused")
-        override suspend fun submitTransactionXdr(envelopeXdrBase64: String): TransactionResponse = error("unused")
+        override suspend fun transaction(txHash: String): TransactionResponse = error("unused")
+        override suspend fun submitTransactionXdr(
+            envelopeXdrBase64: String,
+            attempts: BroadcastAttempts,
+        ): TransactionResponse = error("unused")
     }
 
     private companion object {

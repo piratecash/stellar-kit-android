@@ -46,13 +46,14 @@ class StellarKitUpdateConflationTest {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), KitDatabase::class.java)
             .setQueryCoroutineContext(roomExecutor.asCoroutineDispatcher())
             .build()
-        val server = Server(horizon.url("/").toString())
+        val url = horizon.url("/").toString()
+        val server = Server(url)
         kit = StellarKit(
             signer = WatchOnlySigner(KeyPair.fromAccountId(FakeHorizon.ACCOUNT_ID).publicKey),
             network = Network.TestNet,
             db = db,
             server = server,
-            horizonApi = StellarHorizonApi(server),
+            horizonApi = StellarHorizonApi(server, url),
         )
     }
 

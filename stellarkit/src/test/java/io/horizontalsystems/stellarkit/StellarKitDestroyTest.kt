@@ -308,8 +308,13 @@ class StellarKitDestroyTest {
         override suspend fun accountExists(accountId: String): Boolean =
             throw UnsupportedOperationException()
 
-        override suspend fun submitTransactionXdr(envelopeXdrBase64: String): TransactionResponse =
+        override suspend fun transaction(txHash: String): TransactionResponse =
             throw UnsupportedOperationException()
+
+        override suspend fun submitTransactionXdr(
+            envelopeXdrBase64: String,
+            attempts: BroadcastAttempts,
+        ): TransactionResponse = throw UnsupportedOperationException()
     }
 
     // Horizon knows no account; the operations stream optionally pushes events to trigger the kit's own sync.

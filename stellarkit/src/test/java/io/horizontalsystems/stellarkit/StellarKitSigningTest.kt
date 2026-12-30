@@ -15,6 +15,9 @@ import io.horizontalsystems.stellarkit.room.Tag
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -23,10 +26,12 @@ import org.junit.Test
 import org.stellar.sdk.Account
 import org.stellar.sdk.Asset
 import org.stellar.sdk.KeyPair
+import org.stellar.sdk.Server
 import org.stellar.sdk.Transaction
 import org.stellar.sdk.TransactionBuilderAccount
 import org.stellar.sdk.operations.CreateAccountOperation
 import org.stellar.sdk.operations.PaymentOperation
+import org.stellar.sdk.responses.TransactionResponse
 import java.math.BigDecimal
 import java.util.Base64
 import org.stellar.sdk.Network as StellarSdkNetwork
@@ -161,6 +166,34 @@ class StellarKitSigningTest {
         assertEquals(1, horizonApi.submitCount)
     }
 
+    @Test
+    fun send_answerLost_everyKindThrowsUnconfirmedWithItsHash() = runTest {
+        val recipient = KeyPair.random().accountId
+        val assetId = "USDC:${KeyPair.random().accountId}"
+        val envelope = RawTransactionTestData.unsignedPayment(sourceKeyPair).toEnvelopeXdrBase64()
+        val sends = listOf<suspend () -> Unit>(
+            { kit.sendNative(recipient, BigDecimal.ONE, memo = null) },
+            { kit.sendAsset(assetId, recipient, BigDecimal.ONE, memo = null) },
+            { kit.createAccount(recipient, BigDecimal.ONE, memo = null) },
+            { kit.enableAsset(assetId, memo = null) },
+            { kit.sendTransaction(envelope) },
+        )
+
+        MockWebServer().use { horizon ->
+            repeat(sends.size) {
+                horizon.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            }
+            val url = horizon.url("/").toString()
+            horizonApi.submitApi = StellarHorizonApi(Server(url), url)
+
+            sends.forEach { send ->
+                val error = assertFailsWith<TransactionError.BroadcastUnconfirmed> { send() }
+                assertEquals(transactionFromBase64(horizonApi.submittedEnvelopes.last()).hashHex(), error.txHash)
+            }
+            assertEquals(sends.size, horizon.requestCount)
+        }
+    }
+
     private fun transactionFrom(raw: ByteArray): Transaction {
         val envelope = Base64.getEncoder().encodeToString(raw)
         return transactionFromBase64(envelope)
@@ -219,6 +252,7 @@ class StellarKitSigningTest {
     private class FakeHorizonApi(private val sourceAccountId: String) : HorizonApi {
         var destinationExists = true
         var submitCount = 0
+        var submitApi: HorizonApi? = null
         val submittedEnvelopes = mutableListOf<String>()
 
         override suspend fun loadAccount(accountId: String): TransactionBuilderAccount {
@@ -232,11 +266,18 @@ class StellarKitSigningTest {
         override suspend fun accountExists(accountId: String): Boolean = destinationExists
         override suspend fun transactionExists(txHash: String): Boolean = false
 
-        override suspend fun submitTransactionXdr(envelopeXdrBase64: String) =
-            RawTransactionTestData.response("0".repeat(64)).also {
-                submitCount += 1
-                submittedEnvelopes.add(envelopeXdrBase64)
-            }
+        override suspend fun transaction(txHash: String): TransactionResponse =
+            throw NoSuchElementException(txHash)
+
+        override suspend fun submitTransactionXdr(
+            envelopeXdrBase64: String,
+            attempts: BroadcastAttempts,
+        ): TransactionResponse {
+            submitCount += 1
+            submittedEnvelopes.add(envelopeXdrBase64)
+            return submitApi?.submitTransactionXdr(envelopeXdrBase64, attempts)
+                ?: RawTransactionTestData.response("0".repeat(64))
+        }
     }
 
     private suspend inline fun <reified T : Throwable> assertFailsWith(block: suspend () -> Unit): T {

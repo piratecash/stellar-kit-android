@@ -197,6 +197,29 @@ class RawTransactionBroadcasterTest {
     }
 
     @Test
+    fun broadcast_badSequenceConsumed_isPermanent() = runTest {
+        val decoded = decodedTransaction()
+        horizonApi.submitError = badRequest(transactionResult(TransactionResultCode.txBAD_SEQ))
+        horizonApi.sequenceNumber = decoded.sequenceNumber
+
+        assertFailsWith<BadRequestException> {
+            broadcaster.broadcast(decoded.raw, metadata(decoded))
+        }
+        assertTrue(dao.records.isEmpty())
+    }
+
+    @Test
+    fun broadcast_badSequenceNotConsumed_queues() = runTest {
+        val decoded = decodedTransaction()
+        horizonApi.submitError = badRequest(transactionResult(TransactionResultCode.txBAD_SEQ))
+        horizonApi.sequenceNumber = decoded.sequenceNumber - 1
+
+        val result = broadcaster.broadcast(decoded.raw, metadata(decoded))
+
+        assertEquals(RawTransactionBroadcastStatus.Queued, result.status)
+    }
+
+    @Test
     fun retry_sequenceConsumed_deletesWithoutBroadcast() = runTest {
         val decoded = decodedTransaction()
         dao.insert(record(decoded))
@@ -384,7 +407,13 @@ class RawTransactionBroadcasterTest {
         override suspend fun transactionExists(txHash: String) =
             transactionExistsBlock?.invoke() ?: transactionExists
 
-        override suspend fun submitTransactionXdr(envelopeXdrBase64: String): TransactionResponse {
+        override suspend fun transaction(txHash: String): TransactionResponse =
+            throw UnsupportedOperationException()
+
+        override suspend fun submitTransactionXdr(
+            envelopeXdrBase64: String,
+            attempts: BroadcastAttempts,
+        ): TransactionResponse {
             submitCount += 1
             submitError?.let { throw it }
             submitBlock?.let { return it() }

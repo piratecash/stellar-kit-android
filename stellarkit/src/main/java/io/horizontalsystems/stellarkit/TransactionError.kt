@@ -11,4 +11,12 @@ sealed class TransactionError : Throwable() {
     data object BroadcastAlreadyInProgress : TransactionError() {
         override val message = "Raw transaction broadcast already in progress"
     }
+
+    /** The submit failed and Horizon did not show the transaction afterwards: it may still land. */
+    class BroadcastUnconfirmed(
+        val txHash: String,
+        override val cause: Throwable,
+    ) : TransactionError() {
+        override val message get() = "Broadcast of $txHash unconfirmed"
+    }
 }

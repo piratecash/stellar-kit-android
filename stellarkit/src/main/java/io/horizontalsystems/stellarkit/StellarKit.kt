@@ -78,7 +78,7 @@ class StellarKit private constructor(
         network: Network,
         db: KitDatabase,
         server: Server,
-    ) : this(signer, network, db, server, StellarHorizonApi(server))
+    ) : this(signer, network, db, server, StellarHorizonApi(server, serverUrl(network)))
 
     internal constructor(
         signer: Signer,
@@ -100,6 +100,7 @@ class StellarKit private constructor(
     )
 
     private val stellarNetwork = network.toStellarNetwork()
+    private val transactionSubmitter = TransactionSubmitter(horizonApi)
 
     val isMainNet = network == Network.MainNet
     val sendFee: BigDecimal = BigDecimal(Transaction.MIN_BASE_FEE.toBigInteger(), 7)
@@ -341,11 +342,11 @@ class StellarKit private constructor(
         operation: StellarOperation,
         memo: String?
     ): TransactionResponse {
-        return submitSignedTransaction(signedTransactionInPlace(buildTransaction(operation, memo)))
+        return transactionSubmitter.submit(signedTransactionInPlace(buildTransaction(operation, memo)))
     }
 
     private suspend fun sendTransaction(transaction: Transaction): TransactionResponse {
-        return submitSignedTransaction(signedTransactionInPlace(transaction))
+        return transactionSubmitter.submit(signedTransactionInPlace(transaction))
     }
 
     suspend fun sendTransaction(transactionEnvelope: String): TransactionResponse {
@@ -395,10 +396,6 @@ class StellarKit private constructor(
         transaction.addSignature(signature)
 
         return transaction
-    }
-
-    private suspend fun submitSignedTransaction(transaction: Transaction): TransactionResponse {
-        return horizonApi.submitTransactionXdr(transaction.toEnvelopeXdrBase64())
     }
 
     private fun signedRawTransaction(transaction: Transaction): SignedRawStellarTransaction {
@@ -602,16 +599,16 @@ class StellarKit private constructor(
             return isAssetEnabled(getServer(network), asset, accountId)
         }
 
+        private fun serverUrl(network: Network) = when (network) {
+            Network.MainNet -> "https://horizon.stellar.org"
+            Network.TestNet -> "https://horizon-testnet.stellar.org"
+        }
+
         internal fun getServer(
             network: Network,
             eventListenerFactory: EventListener.Factory? = null,
         ): Server {
-            val serverUrl = when (network) {
-                Network.MainNet -> "https://horizon.stellar.org"
-                Network.TestNet -> "https://horizon-testnet.stellar.org"
-            }
-
-            val server = Server(serverUrl)
+            val server = Server(serverUrl(network))
             if (eventListenerFactory != null) {
                 // Reuse the SDK's default-configured clients (timeouts, interceptors)
                 // and attach only the observer. newBuilder() copies every setting, so
