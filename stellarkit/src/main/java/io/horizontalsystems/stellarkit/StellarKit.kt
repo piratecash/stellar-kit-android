@@ -345,15 +345,14 @@ class StellarKit private constructor(
         return transactionSubmitter.submit(signedTransactionInPlace(buildTransaction(operation, memo)))
     }
 
-    private suspend fun sendTransaction(transaction: Transaction): TransactionResponse {
-        return transactionSubmitter.submit(signedTransactionInPlace(transaction))
-    }
-
-    suspend fun sendTransaction(transactionEnvelope: String): TransactionResponse {
+    /** [beforeBroadcast] runs once the transaction is signed; if it throws, nothing is sent. */
+    suspend fun sendTransaction(transactionEnvelope: String, beforeBroadcast: () -> Unit = {}): TransactionResponse {
         val transaction = Transaction.fromEnvelopeXdr(transactionEnvelope, stellarNetwork)
         check(transaction is Transaction)
 
-        return sendTransaction(transaction)
+        val signed = signedTransactionInPlace(transaction)
+        beforeBroadcast()
+        return transactionSubmitter.submit(signed)
     }
 
     suspend fun signTransaction(transactionEnvelope: String): String {

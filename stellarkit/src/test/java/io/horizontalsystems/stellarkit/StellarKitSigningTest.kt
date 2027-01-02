@@ -32,6 +32,7 @@ import org.stellar.sdk.TransactionBuilderAccount
 import org.stellar.sdk.operations.CreateAccountOperation
 import org.stellar.sdk.operations.PaymentOperation
 import org.stellar.sdk.responses.TransactionResponse
+import org.stellar.sdk.xdr.DecoratedSignature
 import java.math.BigDecimal
 import java.util.Base64
 import org.stellar.sdk.Network as StellarSdkNetwork
@@ -47,13 +48,15 @@ class StellarKitSigningTest {
         database = FakeKitDatabase()
         sourceKeyPair = KeyPair.random()
         horizonApi = FakeHorizonApi(sourceKeyPair.accountId)
-        kit = StellarKit(
-            signer = KeyPairSigner(sourceKeyPair),
-            network = Network.TestNet,
-            db = database,
-            horizonApi = horizonApi,
-        )
+        kit = kitWith(KeyPairSigner(sourceKeyPair))
     }
+
+    private fun kitWith(signer: Signer) = StellarKit(
+        signer = signer,
+        network = Network.TestNet,
+        db = database,
+        horizonApi = horizonApi,
+    )
 
     @After
     fun tearDown() {
@@ -111,12 +114,7 @@ class StellarKitSigningTest {
 
     @Test
     fun signedNative_watchOnly_throwsWatchOnly() = runTest {
-        val watchOnlyKit = StellarKit(
-            signer = WatchOnlySigner(sourceKeyPair.publicKey),
-            network = Network.TestNet,
-            db = database,
-            horizonApi = horizonApi,
-        )
+        val watchOnlyKit = kitWith(WatchOnlySigner(sourceKeyPair.publicKey))
 
         assertFailsWith<StellarKit.WalletError.WatchOnly> {
             watchOnlyKit.signedNative(KeyPair.random().accountId, BigDecimal.ONE, memo = null)
@@ -167,6 +165,36 @@ class StellarKitSigningTest {
     }
 
     @Test
+    fun sendTransaction_unsignedEnvelope_signsOnceThenAsksThenSubmits() = runTest {
+        val steps = mutableListOf<String>()
+        val signer = RecordingSigner(KeyPairSigner(sourceKeyPair)) { steps += "sign" }
+        horizonApi.onSubmit = { steps += "submit" }
+
+        kitWith(signer).sendTransaction(RawTransactionTestData.unsignedPayment(sourceKeyPair).toEnvelopeXdrBase64()) { steps += "ask" }
+
+        assertEquals(listOf("sign", "ask", "submit"), steps)
+        assertEquals(1, transactionFromBase64(horizonApi.submittedEnvelopes.single()).signatures.size)
+    }
+
+    @Test
+    fun sendTransaction_envelopeWithForeignSignature_addsExactlyOne() = runTest {
+        val envelope = RawTransactionTestData.unsignedPayment(sourceKeyPair).apply { sign(KeyPair.random()) }.toEnvelopeXdrBase64()
+
+        kit.sendTransaction(envelope)
+
+        assertEquals(2, transactionFromBase64(horizonApi.submittedEnvelopes.single()).signatures.size)
+    }
+
+    @Test
+    fun sendTransaction_beforeBroadcastThrows_sendsNothing() = runTest {
+        val envelope = RawTransactionTestData.unsignedPayment(sourceKeyPair).toEnvelopeXdrBase64()
+
+        assertFailsWith<IllegalStateException> { kit.sendTransaction(envelope) { error("expired") } }
+
+        assertEquals(0, horizonApi.submitCount)
+    }
+
+    @Test
     fun send_answerLost_everyKindThrowsUnconfirmedWithItsHash() = runTest {
         val recipient = KeyPair.random().accountId
         val assetId = "USDC:${KeyPair.random().accountId}"
@@ -201,6 +229,13 @@ class StellarKitSigningTest {
 
     private fun transactionFromBase64(envelope: String): Transaction {
         return Transaction.fromEnvelopeXdr(envelope, StellarSdkNetwork.TESTNET) as Transaction
+    }
+
+    private class RecordingSigner(private val signer: Signer, private val onSign: () -> Unit) : Signer by signer {
+        override suspend fun sign(hash: ByteArray): DecoratedSignature {
+            onSign()
+            return signer.sign(hash)
+        }
     }
 
     private class FakeKitDatabase : KitDatabase() {
@@ -252,6 +287,7 @@ class StellarKitSigningTest {
     private class FakeHorizonApi(private val sourceAccountId: String) : HorizonApi {
         var destinationExists = true
         var submitCount = 0
+        var onSubmit: () -> Unit = {}
         var submitApi: HorizonApi? = null
         val submittedEnvelopes = mutableListOf<String>()
 
@@ -274,6 +310,7 @@ class StellarKitSigningTest {
             attempts: BroadcastAttempts,
         ): TransactionResponse {
             submitCount += 1
+            onSubmit()
             submittedEnvelopes.add(envelopeXdrBase64)
             return submitApi?.submitTransactionXdr(envelopeXdrBase64, attempts)
                 ?: RawTransactionTestData.response("0".repeat(64))
